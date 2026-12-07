@@ -688,14 +688,20 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
           sug.innerHTML = '<button type="button" disabled>検索中…</button>';
         }
         sug.style.display = 'block';
-        // A late response must not reopen the dropdown after the text
-        // changed or a place was already picked for this field.
+        // A late response must not touch the dropdown once it is stale:
+        // the text changed, or a place is already set for this field.
+        // Typing an exact dictionary name sets state[key] at input time,
+        // so hiding the dropdown here closed the visible candidate list
+        // as soon as the network answer landed. A stale response simply
+        // does nothing; the input / choose / blur / Enter handlers own
+        // the dropdown's visibility, and returning early also keeps the
+        // trailing display='block' from reopening it after a pick.
         function stale() {
           var input = key === 'from' ? inFrom : inTo;
           return state[key] || input.value.trim() !== q;
         }
         fetchNominatim(url).then(function (list) {
-          if (stale()) { sug.style.display = 'none'; return; }
+          if (stale()) return;
           if (!Array.isArray(list)) list = [];
           // Railway stations first when the query asks for a station:
           // relevance order can put a same-named bus stop above the
@@ -741,7 +747,7 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
           });
           sug.style.display = 'block';
         }).catch(function () {
-          if (stale()) { sug.style.display = 'none'; return; }
+          if (stale()) return;
           // With dictionary matches on screen, a network failure needs
           // no message: usable candidates are already there.
           if (!locals.length) {
