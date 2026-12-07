@@ -1581,18 +1581,12 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
         });
       }
 
-      /* ---------- radar mode: verdict from JMA nowcast tile pixels ----------
-         Fallback for environments where every forecast fetch fails (e.g. a
-         CSP connect-src wall on the serving shell blocks fetch/XHR
-         wholesale): the nowcast tiles still arrive as images and, loaded
-         with crossOrigin='anonymous', their pixels are readable through a
-         canvas (confirmed by diagnostics [7]/[8]). The judgement reuses
-         the composite's colour ranks (pixelRank): per sample point, the
-         strongest rain colour across the frames in the travel window
-         wins, and the near-white weakest class never counts as rain.
-         Points/frames whose tiles cannot be loaded or read are excluded;
-         only when nothing at all could be read does the caller fall back
-         to the conventional forecast-failure message. */
+      /* radar pixel sampling helpers: tile coordinates, per-pixel
+         level, tile image loading and frame availability. The
+         judgement reuses the composite's colour ranks (pixelRank):
+         per sample point, the strongest rain colour across the frames
+         in the travel window wins, and the near-white weakest class
+         never counts as rain. */
       function tileXY(lat, lon, z) {
         var n = Math.pow(2, z);
         var fx = (lon + 180) / 360 * n;
@@ -1648,23 +1642,50 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
           })();
         });
       }
-      function radarModeJudge(samples, dep, arr, origErr) {
+
+      /* ---------- verdict decision: radar (nowcast pixels) first ----------
+         The main feature is the rain-cloud judgement over the travel
+         window, so the JMA nowcast pixels decide first: for every
+         sample point, the strongest rain colour across the frames in
+         the window decides (radarPixelLevel — the same pixel logic as
+         the composite display; the near-white weakest class never
+         counts as rain). The nowcast only reaches about one hour
+         ahead, so points whose passage time is past the radar's reach,
+         and points whose tiles could not be read, are filled in from
+         the weather forecast. Only when the radar cannot judge
+         anything at all does the forecast alone decide.
+         radarPrimaryJudge() gathers the per-point radar levels and
+         reports, per point, why a point has no radar level ('beyond' =
+         past the radar's reach, 'unread' = tiles unreadable,
+         'noframes' = no frames at all); it never throws.
+         decideVerdict() is the pure combination step, kept free of
+         DOM/network so it can be unit tested. */
+      function radarPrimaryJudge(samples, whens, dep, arr) {
+        var none = {
+          levels: samples.map(function () { return null; }),
+          whys: samples.map(function () { return 'noframes'; }),
+          reachEnd: null, framesOk: false
+        };
         return ensureRadarFrames().then(function (ok) {
-          if (!ok) throw origErr;
-          // Same frame assembly as the composite display (actual +
-          // forecast frames from just before departure), capped at one
-          // hour past departure — the reach of the nowcast forecast.
-          var capEnd = Math.min(arr.getTime(), dep.getTime() + 3600000);
+          if (!ok || !radarFrames.length) return none;
+          // Radar reach: the last frame time, capped at one hour past
+          // departure — the reach of the nowcast forecast.
+          var lastFrame = radarFrames.reduce(function (m, f) { return Math.max(m, f.time.getTime()); }, 0);
+          var reachEnd = Math.min(dep.getTime() + 3600000, lastFrame);
           var lo = dep.getTime() - 10 * 60000;
           var frames = radarFrames.filter(function (f) {
             var t = f.time.getTime();
-            return t >= lo && t <= capEnd;
+            return t >= lo && t <= Math.min(arr.getTime(), reachEnd);
           });
-          if (!frames.length) throw origErr;
-          var levels = samples.map(function () { return null; }); // null = 判定対象外
+          if (!frames.length) return none;
+          var levels = samples.map(function () { return null; });
+          var whys = samples.map(function (s, i) {
+            return whens[i].getTime() <= reachEnd ? 'unread' : 'beyond';
+          });
           return sequential(frames, function (f) {
             var groups = {};
             samples.forEach(function (s, i) {
+              if (whys[i] === 'beyond') return; // past the reach: the forecast fills this point
               var t = tileXY(s.lat, s.lon, 10);
               var key = t.x + '/' + t.y;
               if (!groups[key]) groups[key] = { t: t, items: [] };
@@ -1674,7 +1695,7 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
               var g = groups[key];
               var url = f.url.replace('{z}', 10).replace('{x}', g.t.x).replace('{y}', g.t.y);
               return loadTileImage(url).then(function (img) {
-                if (!img) return; // load failed: this tile stays 判定対象外
+                if (!img) return; // load failed: this tile stays unread
                 try {
                   var c = document.createElement('canvas'); c.width = 256; c.height = 256;
                   var cx = c.getContext('2d');
@@ -1684,16 +1705,53 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
                     var lv = radarPixelLevel(data, (it.py * 256 + it.px) * 4);
                     if (levels[it.i] === null || lv > levels[it.i]) levels[it.i] = lv;
                   });
-                } catch (e) { /* tainted canvas: this tile stays 判定対象外 */ }
+                } catch (e) { /* tainted canvas: this tile stays unread */ }
               });
             });
           }).then(function () {
-            var known = levels.filter(function (l) { return l !== null; });
-            if (!known.length) throw origErr; // every tile failed: conventional failure message
-            var level = known.reduce(function (m, l) { return Math.max(m, l); }, 0);
-            return { level: level, pointLevels: levels, capped: arr.getTime() > dep.getTime() + 3600000 };
+            levels.forEach(function (lv, i) { if (lv !== null) whys[i] = 'ok'; });
+            return { levels: levels, whys: whys, reachEnd: new Date(reachEnd), framesOk: true };
           });
-        });
+        }).catch(function () { return none; });
+      }
+
+      /* Pure verdict combination. pts: [{ radar: 0|1|2|null,
+         why: 'ok'|'beyond'|'unread'|'noframes', fc: 0|1|2|null }].
+         meta: { reachEnd: Date|null, framesOk: bool }.
+         A radar level wins wherever it exists; the forecast only
+         fills the points the radar could not judge. Returns the
+         overall level (null when nothing could judge at all), the
+         per-point effective levels, and the notes that explain the
+         mix to the user. */
+      function decideVerdict(pts, meta) {
+        var eff = pts.map(function (p) { return p.radar !== null ? p.radar : p.fc; });
+        var known = eff.filter(function (l) { return l !== null; });
+        var usedRadar = pts.some(function (p) { return p.radar !== null; });
+        var beyondFill = pts.some(function (p) { return p.radar === null && p.why === 'beyond' && p.fc !== null; });
+        var unreadFill = pts.some(function (p) { return p.radar === null && p.why === 'unread' && p.fc !== null; });
+        var notes = [];
+        if (usedRadar) {
+          notes.push(beyondFill || unreadFill
+            ? '判定は気象庁ナウキャストの雨雲（実況＋1時間先までの予測）を優先し、レーダーで判定できない部分を天気予報で補っています。'
+            : '判定は気象庁ナウキャストの雨雲（実況＋1時間先までの予測）に基づいています。');
+        } else if (known.length) {
+          var allBeyond = pts.every(function (p) { return p.why === 'beyond'; });
+          notes.push(allBeyond
+            ? '移動時間帯がレーダーの予測範囲を超えているため、天気予報で判定しています。'
+            : '雨雲レーダーを利用できなかったため、天気予報のみで判定しています。');
+        }
+        if (usedRadar && beyondFill && meta.reachEnd) {
+          notes.push(fmtTime(meta.reachEnd) + '以降はレーダーの範囲外のため、天気予報で判定しています。');
+        }
+        if (unreadFill) {
+          notes.push('一部の地点はレーダーを読み取れなかったため、天気予報で判定しています。');
+        }
+        return {
+          level: known.length ? known.reduce(function (m, l) { return Math.max(m, l); }, 0) : null,
+          eff: eff,
+          notes: notes,
+          usedRadar: usedRadar
+        };
       }
 
       var VERDICTS = [
@@ -1716,37 +1774,6 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
         if (!state.to) missing.push('到着点' + (inTo.value.trim() ? '（「' + inTo.value.trim() + '」が見つかりませんでした）' : ''));
         $('#verdict-sub').textContent = missing.join('と') + 'が未設定です。地名を入力して候補から選ぶか、サンプルの地点・現在地で入れてください。';
         $('#verdict-facts').innerHTML = ''; $('#verdict-note').textContent = '';
-      }
-
-      function renderRadarVerdict(res, dep, btn) {
-        var route = res.route;
-        var durationS = route.duration;
-        state.lastDuration = durationS;
-        var arr = arrivalDate(dep, durationS);
-        updateArrNote();
-        var level = res.radar.level;
-        var v = VERDICTS[level];
-        setVerdict(v.big, 'lv' + level);
-        $('#verdict-sub').textContent = v.sub;
-        var facts = '';
-        facts += '<span>距離 <b>' + (route.distance / 1000).toFixed(1) + ' km</b></span>';
-        facts += '<span>所要 <b>約' + Math.max(1, Math.round(durationS / 60)) + '分</b></span>';
-        if (durationS > 0) facts += '<span>平均速度 <b>約' + (route.distance / durationS * 3.6).toFixed(0) + ' km/h</b>（自転車）</span>';
-        facts += '<span>走行 <b>' + fmtTime(dep) + '〜' + fmtTime(arr) + '</b></span>';
-        if (state.arrManual) facts += '<span>移動時間帯 <b>' + Math.max(1, Math.round((arr.getTime() - dep.getTime()) / 60000)) + '分</b>（到着指定）</span>';
-        $('#verdict-facts').innerHTML = facts;
-        var note = '予報APIが使えない環境のため、気象庁ナウキャスト（実況＋1時間先までの予測）で判定しています。';
-        if (route.approx) note += 'ルートは直線の概算です。';
-        if (res.radar.capped) note += ' レーダーで判定できるのは出発から1時間先までで、それより先の時間帯は判定に含まれていません。';
-        var excluded = res.radar.pointLevels.filter(function (l) { return l === null; }).length;
-        if (excluded > 0) note += ' 一部の地点（' + excluded + '地点）はレーダーを読み取れなかったため、判定対象外として残りの地点で判定しています。';
-        $('#verdict-note').textContent = note;
-        // No forecast data exists in radar mode: keep the forecast-only
-        // sections hidden rather than showing stale rows from a prior run.
-        $('#sec-timeline').classList.add('hidden');
-        $('#sec-hours').classList.add('hidden');
-        try { setRadarMode('comp'); } catch (e) {} // show the max composite for this travel window
-        btn.disabled = false; btn.textContent = '雨をチェック';
       }
 
       function runCheck() {
@@ -1792,98 +1819,91 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
           var coords = route.coords;
           try { drawRoute(coords, state.from, state.to); } catch (e) { /* drawing must not kill the verdict */ }
           var samples = samplePoints(coords, 7);
-          return fetchForecasts(samples).then(function (forecasts) {
-            return { route: route, samples: samples, forecasts: forecasts, radarMode: false };
-          }, function (fcErr) {
-            // Every forecast provider failed (blocked fetch etc.):
-            // fall back to radar mode — judge from nowcast tile pixels.
-            // If the radar cannot judge either, radarModeJudge rethrows
-            // fcErr and the conventional failure message is shown.
-            var arrT = arrivalDate(dep, route.duration);
-            return radarModeJudge(samples, dep, arrT, fcErr).then(function (rm) {
-              return { route: route, samples: samples, forecasts: null, radarMode: true, radar: rm };
-            });
+          var arrT = arrivalDate(dep, route.duration);
+          var whens = samples.map(function (s) {
+            return new Date(dep.getTime() + (arrT.getTime() - dep.getTime()) * s.frac);
+          });
+          // The radar (nowcast pixels) is the primary judge; the
+          // forecast only fills the points the radar cannot judge and
+          // takes over alone only when the radar cannot judge
+          // anything. Both run in parallel and either may fail
+          // without killing the other.
+          var radarP = radarPrimaryJudge(samples, whens, dep, arrT);
+          var fcP = fetchForecasts(samples).then(function (f) {
+            return { forecasts: f, err: null };
+          }, function (e) {
+            return { forecasts: null, err: e };
+          });
+          return Promise.all([radarP, fcP]).then(function (pair) {
+            return { route: route, samples: samples, whens: whens, radar: pair[0], forecasts: pair[1].forecasts, fcErr: pair[1].err };
           });
         }).then(function (res) {
-          if (res.radarMode) { renderRadarVerdict(res, dep, btn); return; }
           var route = res.route, samples = res.samples, forecasts = res.forecasts;
           var durationS = route.duration;
           state.lastDuration = durationS;
           var arr = arrivalDate(dep, durationS);
           updateArrNote();
-          var rows = samples.map(function (s, i) {
-            var when = new Date(dep.getTime() + (arr.getTime() - dep.getTime()) * s.frac);
-            var w = pointWeather(forecasts[i], when);
-            return { s: s, when: when, w: w, level: levelOf(w) };
+          var pts = samples.map(function (s, i) {
+            var w = forecasts ? pointWeather(forecasts[i], res.whens[i]) : null;
+            return {
+              s: s, when: res.whens[i], w: w,
+              radar: res.radar.levels[i], why: res.radar.whys[i],
+              fc: w ? levelOf(w) : null
+            };
           });
-          var level = rows.reduce(function (m, r) { return Math.max(m, r.level); }, 0);
+          var dec = decideVerdict(pts.map(function (p) {
+            return { radar: p.radar, why: p.why, fc: p.fc };
+          }), { reachEnd: res.radar.reachEnd, framesOk: res.radar.framesOk });
+          if (dec.level === null) {
+            // Neither the radar nor the forecast could judge anything:
+            // surface the forecast error (the conventional failure).
+            throw res.fcErr || new Error('判定に必要なデータを取得できませんでした');
+          }
+          var level = dec.level;
+          var rows = pts.map(function (p, i) {
+            return { s: p.s, when: p.when, w: p.w, level: dec.eff[i] };
+          });
           var worst = rows.reduce(function (a, b) {
             var pa = a.w && a.w.prob != null ? a.w.prob : -1, pb = b.w && b.w.prob != null ? b.w.prob : -1;
             return pb > pa ? b : a;
           }, rows[0]);
-
-          /* radar echo check across the travel window (departure to arrival) */
-          var radarNote = '';
-          var finished = false;
-          var finish = function () {
-            if (finished) return; finished = true;
-            var v = VERDICTS[level];
-            setVerdict(v.big, 'lv' + level);
-            $('#verdict-sub').textContent = v.sub;
-            var facts = '';
-            facts += '<span>距離 <b>' + (route.distance / 1000).toFixed(1) + ' km</b></span>';
-            facts += '<span>所要 <b>約' + Math.max(1, Math.round(durationS / 60)) + '分</b></span>';
-            if (durationS > 0) facts += '<span>平均速度 <b>約' + (route.distance / durationS * 3.6).toFixed(0) + ' km/h</b>（自転車）</span>';
-            facts += '<span>走行 <b>' + fmtTime(dep) + '〜' + fmtTime(arr) + '</b></span>';
-            if (state.arrManual) facts += '<span>移動時間帯 <b>' + Math.max(1, Math.round((arr.getTime() - dep.getTime()) / 60000)) + '分</b>（到着指定）</span>';
-            if (worst.w && worst.w.prob != null) {
-              facts += '<span>最大降水確率 <b>' + worst.w.prob + '%</b>（' + fmtTime(worst.when) + '頃）</span>';
-            }
-            var maxPrecip = rows.reduce(function (m, r) { return Math.max(m, r.w ? r.w.precip : 0); }, 0);
-            if (maxPrecip > 0) facts += '<span>最大雨量 <b>' + maxPrecip.toFixed(1) + ' mm/h</b></span>';
-            $('#verdict-facts').innerHTML = facts;
-            var notes = [];
-            if (route.approx) {
-              notes.push('ルート検索サービスに接続できなかったため、直線距離からの概算ルート（距離・所要は目安）で判定しています。');
-              if (route.debug) notes.push('接続できなかったサービス：' + route.debug);
-            }
-            if (forecasts._note) notes.push(forecasts._note);
-            if (radarNote) notes.push(radarNote);
-            $('#verdict-note').textContent = notes.join(' ');
-            // Rendering extras must never flip a completed verdict into the
-            // error state: finish() can run inside the promise chain, where
-            // a throw here would land in the outer catch.
+          var v = VERDICTS[level];
+          setVerdict(v.big, 'lv' + level);
+          $('#verdict-sub').textContent = v.sub;
+          var facts = '';
+          facts += '<span>距離 <b>' + (route.distance / 1000).toFixed(1) + ' km</b></span>';
+          facts += '<span>所要 <b>約' + Math.max(1, Math.round(durationS / 60)) + '分</b></span>';
+          if (durationS > 0) facts += '<span>平均速度 <b>約' + (route.distance / durationS * 3.6).toFixed(0) + ' km/h</b>（自転車）</span>';
+          facts += '<span>走行 <b>' + fmtTime(dep) + '〜' + fmtTime(arr) + '</b></span>';
+          if (state.arrManual) facts += '<span>移動時間帯 <b>' + Math.max(1, Math.round((arr.getTime() - dep.getTime()) / 60000)) + '分</b>（到着指定）</span>';
+          if (worst.w && worst.w.prob != null) {
+            facts += '<span>最大降水確率 <b>' + worst.w.prob + '%</b>（' + fmtTime(worst.when) + '頃）</span>';
+          }
+          var maxPrecip = rows.reduce(function (m, r) { return Math.max(m, r.w ? r.w.precip : 0); }, 0);
+          if (maxPrecip > 0) facts += '<span>最大雨量 <b>' + maxPrecip.toFixed(1) + ' mm/h</b></span>';
+          $('#verdict-facts').innerHTML = facts;
+          var notes = [];
+          if (route.approx) {
+            notes.push('ルート検索サービスに接続できなかったため、直線距離からの概算ルート（距離・所要は目安）で判定しています。');
+            if (route.debug) notes.push('接続できなかったサービス：' + route.debug);
+          }
+          dec.notes.forEach(function (n) { notes.push(n); });
+          if (forecasts && forecasts._note) notes.push(forecasts._note);
+          if (!forecasts && dec.usedRadar) notes.push('天気予報は取得できなかったため、レーダーのみで判定しています。');
+          $('#verdict-note').textContent = notes.join(' ');
+          // Rendering extras must never flip a completed verdict into
+          // the error state, so they stay behind try/catch. The
+          // forecast-based sections are reference information and are
+          // shown only when forecast data exists.
+          if (forecasts) {
             try { renderTimeline(rows); } catch (e) {}
             try { renderHours(forecasts[0], dep); } catch (e) {}
-            try { setRadarMode('comp'); } catch (e) {} // show the max composite for this travel window
-            btn.disabled = false; btn.textContent = '雨をチェック';
-          };
-
-          if (radarFrames.length) {
-            var checks = rows.map(function (r) {
-              var bestF = null, bestD = Infinity;
-              radarFrames.forEach(function (f) {
-                var dd = Math.abs(f.time.getTime() - r.when.getTime());
-                if (dd < bestD) { bestD = dd; bestF = f; }
-              });
-              if (!bestF || bestD > 45 * 60000) return Promise.resolve(null);
-              return radarEchoAt(r.s.lat, r.s.lon, bestF.url);
-            });
-            Promise.all(checks).then(function (hits) {
-              try {
-                var known = hits.filter(function (h) { return h !== null; });
-                if (known.length && known.some(function (h) { return h; })) {
-                  radarNote = 'レーダーでも、移動時間帯（' + fmtTime(dep) + '〜' + fmtTime(arr) + '）にルート上へ雨雲がかかっています。';
-                  if (level === 0) level = 1;
-                } else if (known.length) {
-                  radarNote = 'レーダーでも、移動時間帯（' + fmtTime(dep) + '〜' + fmtTime(arr) + '）にルート上へ雨雲はかかっていません。';
-                }
-              } catch (e) { /* radar sampling is best-effort decoration */ }
-              finish();
-            }).catch(function () { finish(); });
           } else {
-            finish();
+            $('#sec-timeline').classList.add('hidden');
+            $('#sec-hours').classList.add('hidden');
           }
+          try { setRadarMode('comp'); } catch (e) {} // show the max composite for this travel window
+          btn.disabled = false; btn.textContent = '雨をチェック';
         }).catch(function (e) {
           setVerdict('判定できませんでした', 'lv2');
           // Name the failing step and the underlying error so a failure
