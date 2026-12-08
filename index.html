@@ -1084,6 +1084,7 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
       // JMA palette ranks for the blue family: the hue formula alone ranks the
       // lightest blue above the deeper (stronger) blues, so pin them explicitly.
       var JMA_RANK = {
+        '242,242,255': 5, // 最弱階級（霧雨クラス。水色より弱い）
         '160,210,255': 10, // 水色（白の次に弱い階級）
         '33,140,255': 20,
         '0,65,255': 30,
@@ -1092,12 +1093,14 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
       function pixelRank(d, i) {
         if (d[i + 3] < 10) return -1;
         var r = d[i], g = d[i + 1], b = d[i + 2];
-        var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-        // 白・ほぼ白は雨雲ではないので重ねない。気象庁の最弱階級 (242,242,255) は
-        // 彩度がほぼ無いためここで落ちる（次の水色 (160,210,255) は差が大きく残る）。
-        if (mx - mn < 30) return -1;
+        // 気象庁のパレット色そのものは、彩度の判定より先に階級として確定させる。
+        // 最弱階級 (242,242,255) は彩度がほぼ無いが、霧雨はこの階級に落ちるため、
+        // ここで落とすと「霧雨なのに降らない判定」になる（2026-12-09 朝の実例で確認）。
         var pinned = JMA_RANK[r + ',' + g + ',' + b];
         if (pinned != null) return pinned;
+        var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+        // パレット色でない白・ほぼ白（輪郭の滲み等）は雨雲ではないので重ねない。
+        if (mx - mn < 30) return -1;
         var delta = mx - mn, hue;
         if (mx === r) hue = 60 * (((g - b) / delta) % 6);
         else if (mx === g) hue = 60 * ((b - r) / delta + 2);
@@ -1585,8 +1588,8 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
          level, tile image loading and frame availability. The
          judgement reuses the composite's colour ranks (pixelRank):
          per sample point, the strongest rain colour across the frames
-         in the travel window wins, and the near-white weakest class
-         never counts as rain. */
+         in the travel window wins, and the weakest class
+         (242,242,255) counts as drizzle (level 1), never as full rain. */
       function tileXY(lat, lon, z) {
         var n = Math.pow(2, z);
         var fx = (lon + 180) / 360 * n;
@@ -1601,7 +1604,7 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
       }
       function radarPixelLevel(d, i) {
         var rk = pixelRank(d, i);
-        if (rk < 0) return 0; // transparent / near-white weakest class: not rain
+        if (rk < 0) return 0; // transparent / non-palette near-white: not rain
         // Strong rain maps to 「降る」: hue-based yellow is rank ~180,
         // orange ~210, red ~240, magenta ~300; the pinned pure yellow
         // (250,245,0) is exactly 40. Blues and green stay 「降りそう」.
@@ -1648,8 +1651,9 @@ var PLACES = {"たつの市":[34.888,134.5191],"新宮市":[[33.7666,135.8586],[
          window, so the JMA nowcast pixels decide first: for every
          sample point, the strongest rain colour across the frames in
          the window decides (radarPixelLevel — the same pixel logic as
-         the composite display; the near-white weakest class never
-         counts as rain). The nowcast only reaches about one hour
+         the composite display; the weakest class counts only as
+         「降りそう」 (drizzle), never as 「降る」). The nowcast only
+         reaches about one hour
          ahead, so points whose passage time is past the radar's reach,
          and points whose tiles could not be read, are filled in from
          the weather forecast. Only when the radar cannot judge
